@@ -137,8 +137,8 @@ struct Summary {
     refreshed_shadows: Vec<usize>,
 }
 
-fn summary(
-    hosts: &[&super::HostList],
+fn summary<'a>(
+    hosts: impl Iterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
 ) -> Summary {
     use super::Step;
@@ -336,10 +336,10 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
 /// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
 /// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+fn reaches_min_weight<'a>(hosts: &[impl Iterator<Item = &'a super::HostList> + Clone]) -> bool {
     let mut weight = 0u64;
     for group in hosts {
-        for h in group {
+        for h in group.clone() {
             let d = h.deferred();
             weight += 1 + d.copies.len() as u64;
             if weight >= MIN_WEIGHT {
@@ -388,7 +388,7 @@ fn execute_locked(
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, stages, taken, order, queue, [0; 2]);
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    let hosts: Vec<_> = lists.iter().map(|&l| crate::list::host_parts_of(l)).collect();
     if !reaches_min_weight(&hosts) {
         STATS[S_SKIP_WEIGHT].fetch_add(1, Relaxed);
         drop(hosts);
@@ -399,9 +399,8 @@ fn execute_locked(
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let sums: Vec<Summary> = hosts.into_iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
     let bounds = plan_bounds_counted(&sums, true);
-    drop(hosts);
     for pair in bounds.windows(2) {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         stages.to(crate::submitzones::Place::Plan);

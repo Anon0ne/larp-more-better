@@ -1289,14 +1289,18 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    host_parts_of(this).collect()
+}
+
+/// Resolve a thin front once. The planner can clone this cursor for the
+/// weight check, then consume the original before detaching any list.
+pub(crate) fn host_parts_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> + Clone {
     let this = thin::for_external(this);
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| p.host.as_ref()).chain(list.host.as_deref()).collect()
+    // SAFETY: the title supplies a closed list or null. As for host_lists_of,
+    // the caller must finish borrowing the parts before detach or reset.
+    let list: Option<&'a List> = unsafe { this.cast::<List>().as_ref() };
+    let earlier = list.map_or(&[][..], |l| l.earlier.as_slice());
+    earlier.iter().map(|p| p.host.as_ref()).chain(list.and_then(|l| l.host.as_deref()))
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -4593,6 +4597,28 @@ mod lazy_spare_tests {
 
     fn address(host: &crate::host::HostList) -> usize {
         std::ptr::from_ref(host) as usize
+    }
+
+    #[test]
+    fn planning_cursor_is_repeatable_and_empty_after_detach() {
+        assert_eq!(host_parts_of(null()).count(), 0);
+        let mut allocator = null();
+        assert_eq!(create_allocator(null(), 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut this = null();
+        assert_eq!(new_list(0, allocator, null(), &LIST_IIDS[0], &mut this), S_OK);
+        assert_eq!(close(this), S_OK);
+        {
+            let parts = host_parts_of(this);
+            let expected = host_list(this).map(address);
+            assert!(expected.is_some());
+            assert_eq!(parts.clone().next().map(address), expected);
+            assert_eq!(parts.map(address).collect::<Vec<_>>(), [expected.unwrap()]);
+        }
+        let (taken, _) = detach(&[this]);
+        assert_eq!(host_parts_of(this).count(), 0);
+        drop(taken);
+        list_release(this);
+        allocator_release(allocator);
     }
 
     #[test]
