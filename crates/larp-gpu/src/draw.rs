@@ -987,6 +987,8 @@ impl ListViews {
 struct HostInputViews {
     vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
     vertex_count: u8,
+    // Non-null candidates in the CPU array, including any retained tail.
+    vertex_slots: u32,
     index: Option<D3D12_INDEX_BUFFER_VIEW>,
 }
 
@@ -999,19 +1001,58 @@ impl Default for HostInputViews {
                 StrideInBytes: 0,
             }; 32],
             vertex_count: 0,
+            vertex_slots: 0,
             index: None,
         }
     }
 }
 
 impl HostInputViews {
+    /// Rebuild only the prefix the old IA call would send. Gaps in a
+    /// sparse layout must still be null; slots beyond the prefix survive.
+    #[inline]
+    fn update_vertex(
+        &mut self,
+        slots: u32,
+        mut resolve: impl FnMut(usize) -> D3D12_VERTEX_BUFFER_VIEW,
+    ) -> Option<&[D3D12_VERTEX_BUFFER_VIEW]> {
+        let count = (u32::BITS - slots.leading_zeros()) as usize;
+        let mut changed = count > usize::from(self.vertex_count);
+        if count == 0 {
+            return None;
+        }
+        // Clear holes left by earlier layouts, even after clear() invalidates
+        // the binding count. Other gaps are already zero in the CPU array.
+        let prefix = u32::MAX >> slots.leading_zeros();
+        let mut visit = slots | (self.vertex_slots & prefix);
+        self.vertex_slots = (self.vertex_slots & !prefix) | slots;
+        while visit != 0 {
+            let i = visit.trailing_zeros() as usize;
+            visit &= visit - 1;
+            let old = &mut self.vertex[i];
+            let next = if slots & (1 << i) != 0 { resolve(i) } else { D3D12_VERTEX_BUFFER_VIEW::default() };
+            if old.BufferLocation != next.BufferLocation
+                || old.SizeInBytes != next.SizeInBytes
+                || old.StrideInBytes != next.StrideInBytes
+            {
+                *old = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        self.vertex_count = count as u8;
+        Some(&self.vertex[..count])
+    }
+
     fn clear(&mut self) {
         self.vertex_count = 0;
         self.index = None;
     }
 }
 
-#[inline]
+#[cfg(test)]
 fn vertex_views_match(
     bound: &[D3D12_VERTEX_BUFFER_VIEW],
     bound_count: u8,
@@ -6219,41 +6260,26 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
+            let views = self.host_input.update_vertex(slots, |slot| {
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
-                    continue;
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
                 }
                 let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
                     whole = false;
-                    continue;
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
+                D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
-                };
-                self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
-            }
-            if count > 0
-                && !vertex_views_match(
-                    &self.host_input.vertex,
-                    self.host_input.vertex_count,
-                    &views[..count],
-                )
-            {
-                // SAFETY: an open list; the views name live host buffers.
-                unsafe {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
-                self.host_input.vertex[..count].copy_from_slice(&views[..count]);
-                self.host_input.vertex_count = count as u8;
+            });
+            if let Some(views) = views {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(views)) };
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -16938,6 +16964,57 @@ mod tests {
                 }
                 old[r.clone()].copy_from_slice(&new[r]);
                 assert_eq!(old, new);
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_vertex_updates_match_full_array_rebuild() {
+        let mut old = HostInputViews::default();
+        let mut new = HostInputViews::default();
+        let mut seed = 0x42u32;
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i % 31 == 0 {
+                old.clear();
+                new.clear();
+            }
+            let mask = [0, 1, 0b101, 0x80000001, u32::MAX, seed, seed & 15][i % 7];
+            let view = |slot: usize| {
+                if (slot + i) % 5 == 0 {
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
+                }
+                D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: 256 * (slot as u64 + 1),
+                    SizeInBytes: 64 + (i % 3) as u32,
+                    StrideInBytes: 4 + (i % 2) as u32,
+                }
+            };
+            for _ in 0..2 {
+                let mut full = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                let mut count = 0;
+                for (slot, dst) in full.iter_mut().enumerate() {
+                    if mask & (1 << slot) != 0 {
+                        *dst = view(slot);
+                        count = slot + 1;
+                    }
+                }
+                let emit = count != 0 && !vertex_views_match(&old.vertex, old.vertex_count, &full[..count]);
+                let mut seen = 0u32;
+                let got = new.update_vertex(mask, |slot| {
+                    seen |= 1 << slot;
+                    view(slot)
+                });
+                assert_eq!(seen, mask);
+                assert_eq!(got.is_some(), emit);
+                if let Some(sent) = got {
+                    assert_eq!(sent.len(), count);
+                    assert!(vertex_views_match(&full, count as u8, sent));
+                    old.vertex[..count].copy_from_slice(&full[..count]);
+                    old.vertex_count = count as u8;
+                }
+                assert_eq!(new.vertex_count, old.vertex_count);
+                assert!(vertex_views_match(&new.vertex, 32, &old.vertex));
             }
         }
     }
