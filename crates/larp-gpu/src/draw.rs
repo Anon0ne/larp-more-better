@@ -2025,6 +2025,37 @@ fn static_view_table_layout(
     }
 }
 
+// Only borrow thread-local storage when a table actually selects a byte
+// view. Keep it across the stage's tables, including early-return paths.
+thread_local! {
+    static SCRATCH_VIEWED: std::cell::Cell<Vec<(u32, ResourceType)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct SlotViews(Vec<(u32, ResourceType)>);
+
+impl SlotViews {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn push(&mut self, entry: (u32, ResourceType)) {
+        if self.0.capacity() == 0 {
+            self.0 = SCRATCH_VIEWED.take();
+        }
+        self.0.push(entry);
+    }
+}
+
+impl Drop for SlotViews {
+    fn drop(&mut self) {
+        if self.0.capacity() != 0 {
+            self.0.clear();
+            SCRATCH_VIEWED.set(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scratch {
     /// Fallback buffer for stages with `> 32` user-data dwords ([`State::bind_stages`]).
@@ -10567,6 +10598,7 @@ impl State {
         }
         let single_table_stage = plan.tables.len() == 1;
         let use_provenance = crate::perf_flags::store_provenance();
+        let mut viewed = SlotViews::default();
         let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
@@ -10675,19 +10707,12 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            thread_local! {
-                static SCRATCH_VIEWED: std::cell::RefCell<Vec<(u32, ResourceType)>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
-            let mut viewed = SCRATCH_VIEWED.with(|v| {
-                let mut v = v.take();
-                v.clear();
-                v
-            });
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
-            if takes_slots && !built.bytes.is_empty() {
+            viewed.clear();
+            if !built.bytes.is_empty() && (table_plan.every_slot || !table_plan.slot_bits.is_empty()) {
                 for &k in &built.bytes {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    if (table_plan.every_slot || slot) && reads.has(u32::from(k)) {
+                    let slot = table_plan.every_slot
+                        || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                    if slot && reads.has(u32::from(k)) {
                         if let Some(kind) = built
                             .at
                             .get(k as usize)
@@ -10700,6 +10725,7 @@ impl State {
                     }
                 }
             }
+            let viewed = viewed.0.as_slice();
             let strip_shifts = built.strip_shifts(inputs.packed_shifts);
             let own_cache_key = (cache_on
                 && cfg!(not(feature = "diagnostics"))
@@ -10711,12 +10737,10 @@ impl State {
                 && reach as usize <= len)
                 .then_some((b_chunk, b_offset, table_plan_ptr));
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
-                SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
             } else if let Some(key) = own_cache_key
                 && let Some(&(own_chunk, own_offset, own_len)) = self.own_table_cache.get(&key)
             {
-                SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed {
                     slot,
                     source: Source::Table(at),
@@ -10773,9 +10797,8 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for &(k, kind) in &viewed {
+                for &(k, kind) in viewed {
                     let Some(word) = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, writes.at(k, kind)) else {
-                        SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                         return None;
                     };
                     if let Some(w) = words.get_mut(start + k as usize) {
@@ -10785,7 +10808,6 @@ impl State {
                 if !inputs.packed_shifts {
                     strip_table_words_shifts(&mut words[start..]);
                 }
-                SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0, gpu: 0, room: 0 });
                 last_own_cache_key = own_cache_key;
             }
@@ -16888,6 +16910,24 @@ mod tests {
             assert!(tables.get(idx).is_none());
         }
         assert!(!pool.is_empty());
+    }
+
+    #[test]
+    fn slot_views_are_lazy_and_never_carry_entries_between_tables_or_stages() {
+        let mut a = SlotViews::default();
+        a.clear();
+        assert_eq!(a.0.capacity(), 0);
+        a.push((65, ResourceType::Uav));
+        let ptr = a.0.as_ptr();
+        a.clear();
+        a.push((1, ResourceType::Cbv));
+        assert_eq!(a.0, [(1, ResourceType::Cbv)]);
+        assert_eq!(a.0.as_ptr(), ptr);
+        drop(a);
+        let mut b = SlotViews::default();
+        b.push((0, ResourceType::Uav));
+        assert_eq!(b.0.as_ptr(), ptr);
+        assert_eq!(b.0, [(0, ResourceType::Uav)]);
     }
 
     #[test]
