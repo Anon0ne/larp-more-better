@@ -148,7 +148,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -156,7 +156,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -1086,7 +1086,7 @@ fn fast_bind_enabled() -> bool {
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
-/// rests on, beside the title's own set calls (which empty the note): the
+/// rests on, beside changes to views the pipeline actually reads: the
 /// list and its refreshes ([`HostList::refresh_key`]: another host list has
 /// nothing set, and after the list's refreshes were emptied each copy is
 /// asked again), the count of changes and the frame the host copies were
@@ -5629,25 +5629,36 @@ impl State {
         }
     }
 
-    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
+    /// Preserve the recorded binding when the title replays identical views
+    /// or edits an unused slot. A different pipeline mask, refresh epoch,
+    /// frame or buffer generation still forces input_buffers to resolve it.
+    #[inline]
+    fn write_vertex_views(&mut self, start: u32, views: impl Iterator<Item = VertexView>) {
+        let active = self.input_vertex.map_or(0, |key| key.3);
+        for ((slot, old), view) in self.vertex.iter_mut().enumerate().skip(start as usize).zip(views) {
+            if *old != view {
+                *old = view;
+                if active & (1u32 << slot) != 0 {
+                    self.input_vertex = None;
+                }
             }
         }
     }
 
+    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.write_vertex_views(start, views.iter().copied());
+    }
+
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
-        }
+        self.write_vertex_views(start, std::iter::repeat_n(VertexView::default(), count as usize));
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -16940,6 +16951,41 @@ mod tests {
                 assert_eq!(old, new);
             }
         }
+    }
+
+    #[test]
+    fn repeated_input_writes_only_invalidate_views_read_by_the_recorded_layout() {
+        let mut state = State::default();
+        let v = VertexView { address: 4096, size: 64, stride: 16 };
+        let index = IndexView { address: 8192, size: 128, format: 57 };
+        state.set_vertex_buffers(30, &[v, v]);
+        state.set_index_buffer(Some(&index));
+        let vertex_key = Some(((1, 2), 3, 4, 1 << 31));
+        let index_key = Some(((1, 2), 3, 4, 0));
+        state.input_vertex = vertex_key;
+        state.input_index = index_key;
+        state.set_vertex_buffers(31, &[v, v]);
+        state.set_index_buffer(Some(&index));
+        state.clear_vertex_buffers(30, 1);
+        assert_eq!(state.vertex[30], VertexView::default());
+        assert_eq!(state.input_vertex, vertex_key);
+        assert_eq!(state.input_index, index_key);
+        for next in [
+            VertexView { stride: 32, ..v }, VertexView { size: 96, ..v }, VertexView { address: 4097, ..v },
+        ] {
+            state.set_vertex_buffers(31, &[next]);
+            assert_eq!(state.input_vertex, None);
+            state.set_vertex_buffers(31, &[v]);
+            state.input_vertex = vertex_key;
+        }
+        state.clear_vertex_buffers(31, 2);
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.input_index, index_key);
+        state.set_index_buffer(Some(&IndexView { format: 42, ..index }));
+        assert_eq!(state.input_index, None);
+        state.input_index = index_key;
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None);
     }
 
     #[test]
